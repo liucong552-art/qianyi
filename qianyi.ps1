@@ -1,6 +1,6 @@
 # Windows PowerShell 5.1 and later. Credentials stay in the local SSH client.
 $ErrorActionPreference = 'Stop'
-$QianyiPythonHash = 'ffc1249ccb025ab59515a9aab613c59a09583d488521385479efaa67e6dfce55'
+$QianyiPythonHash = '05d0a03f7d973feee5f74ba269ad5fc2896a35c173bf5344a336f4b898c3b0c3'
 $QianyiFrameLimit = 32MB + 8192 + 128
 $QianyiLinuxBootstrap = @'
 set -eu

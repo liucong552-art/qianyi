@@ -41,7 +41,7 @@ def node(tag, port, *, quota=False, iplimit=False, nat=False, label="source"):
     if main:
         meta["PRIVATE_KEY"] = key
     else:
-        meta.update(TAG=tag, EXPIRE_EPOCH=str(int(time.time()) + 3600), IP_VERSION=family,
+        meta.update(TAG=tag, CREATE_EPOCH="1700000000", EXPIRE_EPOCH=str(int(time.time()) + 3600), IP_VERSION=family,
                     PQ_LIMIT_BYTES="100" if quota else "", IP_LIMIT="2" if iplimit else "0",
                     IP_STICKY_SECONDS="120")
     reality = dict(serverNames=[sni], privateKey=key, shortIds=[short], dest=dest)
@@ -64,9 +64,13 @@ def node(tag, port, *, quota=False, iplimit=False, nat=False, label="source"):
     return q.Node(tag, port, meta, config, url, limits, slots)
 
 
-def packet(nodes, origin="a" * 64, blacklist=(), daily=None):
-    return q.encode_json(dict(format=q.FORMAT, origin=origin, profile={"test": "profile"},
-                              nodes=[asdict(n) for n in nodes], blacklist=list(blacklist), daily=daily))
+XRAY_ID = {"version": "26.3.27", "arch": "x86_64", "sha256": "a" * 64}
+
+
+def packet(nodes, origin="a" * 64, blacklist=(), daily=None, whitelist=(), xray=None):
+    return q.encode_json(dict(format=q.BUNDLE_FORMAT, origin=origin, profile={"test": "profile"},
+                              xray=xray or XRAY_ID, nodes=[asdict(n) for n in nodes],
+                              blacklist=list(blacklist), whitelist=list(whitelist), daily=daily))
 
 
 DAILY_PROGRAM = (Path(__file__).parent / "fixtures/jieshu_traffic.py").read_bytes()
@@ -151,6 +155,12 @@ class FakeHost(q.Host):
     def identity(self):
         return "b" * 64
 
+    def xray_identity(self):
+        return XRAY_ID
+
+    def check_xray_processes(self, _port, _pids):
+        pass
+
     def profile(self, _nat):
         return {"test": "profile"}
 
@@ -167,8 +177,8 @@ class FakeHost(q.Host):
             entries = ", ".join(f"{address.removesuffix('/32')} . {port}" for port, address in self.legacy_rules)
             return SimpleNamespace(stdout=f"set banned {{ type ipv4_addr . inet_service; elements = {{ {entries} }} }}")
         if args == ("nft", "-j", "-a", "list", "chain", "inet", q.CIDR_TABLE, "pre"):
-            values = [{"rule": {"handle": handle, "comment": f"jshcidr:{port}:{address}"}}
-                      for handle, (port, address) in enumerate(sorted(self.cidr_rules), 1)]
+            values = [{"rule": {"handle": handle, "comment": q.ban_comment(port, address, owner)}}
+                      for handle, (port, address, owner) in enumerate(sorted(self.cidr_rules), 1)]
             return SimpleNamespace(stdout=q.encode_json({"nftables": values}).decode())
         raise AssertionError(args)
 
@@ -222,7 +232,7 @@ class FakeHost(q.Host):
         if set(self.inspect_owners(set(by_port), by_port)) != set(by_port):
             raise q.MigrationError("simulated listener check")
 
-    def check_optional_policies(self, _ports):
+    def check_optional_policies(self, _ports, *, source=False):
         pass
 
     def capture_ip_slots(self, value):
@@ -267,8 +277,8 @@ class FakeHost(q.Host):
             elif line.startswith(f"add chain inet {q.CIDR_TABLE} pre "):
                 continue
             elif line.startswith(prefix):
-                address, _, port, _, _ = q.CIDR_RULE.fullmatch(line.removeprefix(prefix)).groups()
-                self.cidr_rules.add(q.ban_entry(int(port), address))
+                address, _, port, _, _, owner = q.CIDR_RULE.fullmatch(line.removeprefix(prefix)).groups()
+                self.cidr_rules.add(q.ban_entry(int(port), address, owner or ""))
             elif line.startswith(f"delete rule inet {q.CIDR_TABLE} pre handle "):
                 self.cidr_rules.remove(handles[int(line.split()[-1])])
             elif line == f"delete table inet {q.CIDR_TABLE}":
@@ -317,7 +327,7 @@ class TransactionTests(unittest.TestCase):
                                          MAIN_DEFAULTS=str(root / "defaults"),
                                          CIDR_STATE=str(root / "jsh-cidrban.nft"),
                                          LEGACY_BAN_STATE=str(root / "jsh-ipban.nft"),
-                                         TRAFFIC_PROGRAM=str(program),
+                                         TRAFFIC_PROGRAM=str(program), WHITE_DIR=root / "whitelist",
                                          JOURNAL=str(state / ".qianyi-recovery.json"), LEGACY={},
                                          permit_file=lambda table: run / f"{table}.permit"))
         def fixture_read(path, _maximum=q.MAX_STATE_FILE):
@@ -394,7 +404,7 @@ class TransactionTests(unittest.TestCase):
         self.assertNotIn(self.old.unit, self.host.enabled_units)
         self.assertFalse(any(self.keep.unit in action[1:] for action in self.host.actions))
         self.assert_clean()
-        origin, _, next_nodes, bans, daily = q.decode_bundle(q.source_bundle(self.host))
+        origin, _, _, next_nodes, bans, _, daily = q.decode_bundle(q.source_bundle(self.host))
         self.assertEqual(origin, self.host.identity())
         self.assertFalse(bans)
         self.assertIsNone(daily)
@@ -505,18 +515,21 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(q.MigrationError, "重复"):
             q.decode_bundle(packet([node("main", 443), node("vless-temp-a", 40000), node("vless-temp-b", 40000)]))
 
-    def test_source_exports_cidr_and_legacy_bans_for_migrated_ports(self):
-        wanted = {(40000, "192.0.2.0/24"), (40001, "198.51.100.25/32")}
-        self.setup_cidr_rules({(40000, "192.0.2.0/24"), (40024, "203.0.113.2/32")})
-        self.host.legacy_rules = {(40001, "198.51.100.25/32")}
-        _, _, _, bans, _ = q.decode_bundle(q.source_bundle(self.host))
-        self.assertEqual(bans, wanted)
+    def test_source_exports_only_native_bans_for_migrated_ports(self):
+        owned = (40000, "192.0.2.0/24", q.rule_owner(self.old))
+        self.setup_cidr_rules({owned, (40024, "203.0.113.2/32", "")})
+        self.host.legacy_rules = {(40030, "198.51.100.25/32")}
+        _, _, _, _, bans, _, _ = q.decode_bundle(q.source_bundle(self.host))
+        self.assertEqual(bans, {owned})
         self.assertEqual(self.host.actions, [])
+        self.host.legacy_rules = {(40001, "198.51.100.25/32")}
+        with self.assertRaisesRegex(q.MigrationError, "旧版 jsh_ipban"):
+            q.source_bundle(self.host)
 
     def test_migration_merges_bans_and_keeps_other_ports(self):
-        old = {(40000, "203.0.113.5/32"), (40001, "192.0.2.0/24")}
+        old = {(40000, "203.0.113.5/32", ""), (40001, "192.0.2.0/24", "")}
         previous = self.setup_cidr_rules(old)
-        new = {(40000, "198.51.100.2/32")}
+        new = {(40000, "198.51.100.2/32", "")}
         q.apply_bundle(self.host, packet([node("main", 443), node("vless-temp-new", 40000)],
                                          blacklist={(40000, "203.0.113.5/32")} | new))
         self.assertEqual(self.host.cidr_rules, old | new)
@@ -526,7 +539,7 @@ class TransactionTests(unittest.TestCase):
         self.assert_clean()
 
     def test_migration_adds_native_service_on_previously_empty_target(self):
-        ban = (40024, "198.51.100.2/32")
+        ban = (40024, "198.51.100.2/32", "")
         self.host.legacy_rules = {(40001, "192.0.2.3/32")}
         q.apply_bundle(self.host, packet([node("main", 443), node("vless-temp-new", 40024)], blacklist=[ban]))
         self.assertEqual(self.host.cidr_rules, {ban})
@@ -536,7 +549,7 @@ class TransactionTests(unittest.TestCase):
         self.assert_clean()
 
     def test_rollback_restores_previous_blacklist_and_removes_only_added_entries(self):
-        old = {(40000, "203.0.113.5/32"), (40001, "192.0.2.0/24")}
+        old = {(40000, "203.0.113.5/32", ""), (40001, "192.0.2.0/24", "")}
         previous = self.setup_cidr_rules(old)
         new = node("vless-temp-new", 40000)
         self.host.fail_start = new.unit
@@ -558,17 +571,18 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(self.host.enabled(q.CIDR_UNIT))
         self.assert_clean()
 
-    def test_daily_history_replaces_same_identity_and_keeps_target_baselines(self):
+    def test_duplicate_import_keeps_target_quota_and_daily_baselines(self):
         module = self.setup_daily()
-        nodes = [copy.deepcopy(self.main), copy.deepcopy(self.old)]
-        q.apply_bundle(self.host, packet(nodes, daily=daily_payload(nodes)))
-        self.assertEqual(self.daily_counts(self.old.tag), {"upload": 1000, "download": 2000})
+        nodes = [node("main", 443), node("vless-temp-new", 40000, quota=True)]
+        snapshot = packet(nodes, daily=daily_payload(nodes))
+        q.apply_bundle(self.host, snapshot)
+        self.host.daily_kernel.add(q.daily_key(nodes[1]), 7, 9)
+        self.host.collect_daily(module)
+        self.assertEqual(self.daily_counts(nodes[1].tag), {"upload": 1007, "download": 2009})
+        with self.assertRaisesRegex(q.MigrationError, "拒绝重复导入"):
+            q.apply_bundle(self.host, snapshot)
+        self.assertEqual(self.daily_counts(nodes[1].tag), {"upload": 1007, "download": 2009})
         self.assertEqual(self.daily_counts(self.keep.tag), {"upload": 500, "download": 600})
-        self.host.collect_daily(module)
-        self.assertEqual(self.daily_counts(self.old.tag), {"upload": 1000, "download": 2000})
-        self.host.daily_kernel.add(q.daily_key(self.old), 7, 9)
-        self.host.collect_daily(module)
-        self.assertEqual(self.daily_counts(self.old.tag), {"upload": 1007, "download": 2009})
         self.assert_clean()
 
     def test_daily_history_follows_a_remapped_tag_and_preserves_other_nodes(self):
@@ -597,24 +611,21 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.daily_counts(self.keep.tag), {"upload": 503, "download": 604})
         self.assert_clean()
 
-    def test_daily_component_is_installed_when_the_target_does_not_have_it(self):
+    def test_missing_daily_component_rejects_import_without_installing(self):
         nodes = [node("main", 443), node("vless-temp-new", 40000)]
-        with patch.object(q, "urlopen", return_value=BytesIO(DAILY_PROGRAM)):
-            q.apply_bundle(self.host, packet(nodes, daily=daily_payload(nodes)))
-        self.assertEqual(Path(q.TRAFFIC_PROGRAM).read_bytes(), DAILY_PROGRAM)
-        self.assertEqual(self.daily_counts(nodes[1].tag), {"upload": 1000, "download": 2000})
-        self.assertTrue(all(self.host.active(unit) and self.host.enabled(unit) for unit in q.TRAFFIC_ENABLED))
-        self.assert_clean()
-
-    def test_failed_install_removes_new_daily_component_and_its_files(self):
-        nodes = [node("main", 443), node("vless-temp-new", 40000)]
-        self.host.fail_start = nodes[1].unit
-        with patch.object(q, "urlopen", return_value=BytesIO(DAILY_PROGRAM)), \
-                self.assertRaisesRegex(q.MigrationError, "simulated start failure"):
+        with self.assertRaisesRegex(q.MigrationError, "安装原生每日流量组件"):
             q.apply_bundle(self.host, packet(nodes, daily=daily_payload(nodes)))
         self.assertFalse(any(path.exists() for path in q.daily_files()))
-        self.assertFalse(q.daily_path().parent.exists())
-        self.assertFalse(self.host.daily_kernel.exists)
+        self.assertEqual(self.current(443), self.main)
+        self.assert_clean()
+
+    def test_xray_version_and_binary_mismatch_stop_before_mutation(self):
+        nodes = [node("main", 443)]
+        for remote, expected in ((dict(XRAY_ID, version="26.1.23"), "实际版本"),
+                                 (dict(XRAY_ID, sha256="b" * 64), "二进制 SHA-256")):
+            with self.subTest(expected=expected), self.assertRaisesRegex(q.MigrationError, expected):
+                q.apply_bundle(self.host, packet(nodes, xray=remote))
+        self.assertEqual(self.host.actions, [])
         self.assert_clean()
 
     def test_source_samples_unsaved_daily_bytes_and_exports_only_portable_history(self):
@@ -624,7 +635,7 @@ class TransactionTests(unittest.TestCase):
         ancient = (dt.datetime.now(module.TZ).date() - dt.timedelta(days=30)).isoformat()
         state["users"][self.old.tag]["days"][ancient] = {"upload": 999, "download": 999}
         module.save_state(q.daily_path(), state)
-        _, _, _, _, daily = q.decode_bundle(q.source_bundle(self.host))
+        _, _, _, _, _, _, daily = q.decode_bundle(q.source_bundle(self.host))
         records = daily["users"]
         self.assertNotIn("last", records[self.old.tag])
         self.assertNotIn(ancient, records[self.old.tag]["days"])
@@ -651,7 +662,7 @@ class BlacklistFormatTests(unittest.TestCase):
         data = data.replace("priority -150", "priority mangle").replace("{ tcp, udp }", "{ 6, 17 }")
         data = data.replace("ip saddr 198.51.100.2/32", "ip saddr 198.51.100.2")
         data = data.replace("counter drop", "counter packets 7 bytes 421 drop")
-        self.assertEqual(q.cidr_entries(data), {(40024, "198.51.100.2/32")})
+        self.assertEqual(q.cidr_entries(data), {(40024, "198.51.100.2/32", "")})
         with self.assertRaises(q.MigrationError):
             q.cidr_entries(data.replace("th dport 40024", "th dport 22"))
 
@@ -661,12 +672,12 @@ class BlacklistFormatTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("QIANyi_NFT_NETNS") == "1", "requires an isolated nftables namespace")
     def test_kernel_blacklist_listing_and_rollback_handles(self):
-        old = (40024, "198.51.100.2/32")
-        added = (40024, "203.0.113.0/24")
+        old = (40024, "198.51.100.2/32", "")
+        added = (40024, "203.0.113.0/24", "a" * 32)
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             host = q.Host(work)
-            with patch.multiple(q, BAN_LOCKS=(), CIDR_STATE=str(work / "cidr"),
+            with patch.multiple(q, CIDR_STATE=str(work / "cidr"),
                                 LEGACY_BAN_STATE=str(work / "legacy")):
                 self.assertFalse(host.tables(), "the test must run in a fresh network namespace")
                 host.nft(q.extend_cidr_state(None, {old, added}).decode())
@@ -676,7 +687,24 @@ class BlacklistFormatTests(unittest.TestCase):
                 host.nft("""create table inet jsh_ipban
 add set inet jsh_ipban banned { type ipv4_addr . inet_service; }
 add element inet jsh_ipban banned { 192.0.2.7 . 40024, 192.0.2.8 . 40025 }""")
-                self.assertEqual(host.source_blacklist({40024}), {old, (40024, "192.0.2.7/32")})
+                self.assertEqual(q.legacy_ban_entries(host.run("nft", "-n", "list", "set", "inet",
+                                                              "jsh_ipban", "banned").stdout),
+                                 {(40024, "192.0.2.7/32", ""), (40025, "192.0.2.8/32", "")})
+
+    @unittest.skipUnless(os.environ.get("QIANyi_NFT_NETNS") == "1", "requires an isolated nftables namespace")
+    def test_kernel_blacklist_related_whitelist_keeps_protocol_and_families(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = q.Host(Path(tmp))
+            for port, ipv4, ipv6 in (
+                (40024, ["192.0.2.7", "192.0.2.8"], ["2001:db8::7"]),
+                (40025, ["192.0.2.7"], []),
+                (40026, [], ["2001:db8::7"]),
+            ):
+                rule = dict(port=port, owner="a" * 32, protocols=["tcp", "udp"], ipv4=ipv4, ipv6=ipv6)
+                host.nft(q.white_text(rule))
+                listing = host.run("nft", "-n", "list", "table", "inet", f"s5wl_{port}").stdout
+                self.assertEqual(q.white_spec(listing, port, saved=False), rule)
+                self.assertEqual(q.white_spec(q.white_text(rule), port, saved=True), rule)
 
     @unittest.skipUnless(os.environ.get("QIANyi_NFT_NETNS") == "1", "requires an isolated nftables namespace")
     def test_kernel_daily_history_uses_local_baselines(self):
@@ -784,7 +812,7 @@ class SshFrameTests(unittest.TestCase):
         events = []
         class Output(BytesIO):
             def write(self, data):
-                self_test.assertEqual(events, ["legacy checked", "legacy cleaned", "workspace removed"])
+                self_test.assertEqual(events, ["legacy checked", "workspace removed"])
                 return super().write(data)
 
         self_test = self
