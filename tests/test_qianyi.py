@@ -693,15 +693,18 @@ add element inet jsh_ipban banned { 192.0.2.7 . 40024, 192.0.2.8 . 40025 }""")
 
     @unittest.skipUnless(os.environ.get("QIANyi_NFT_NETNS") == "1", "requires an isolated nftables namespace")
     def test_kernel_blacklist_related_whitelist_keeps_protocol_and_families(self):
-        port = 40024
-        rule = dict(port=port, owner="a" * 32, protocols=["tcp", "udp"],
-                    ipv4=["192.0.2.7", "192.0.2.8"], ipv6=["2001:db8::7"])
         with tempfile.TemporaryDirectory() as tmp:
             host = q.Host(Path(tmp))
-            host.nft(q.white_text(rule))
-            listing = host.run("nft", "-n", "list", "table", "inet", f"s5wl_{port}").stdout
-            self.assertEqual(q.white_spec(listing, port, saved=False), rule)
-            self.assertEqual(q.white_spec(q.white_text(rule), port, saved=True), rule)
+            for port, ipv4, ipv6 in (
+                (40024, ["192.0.2.7", "192.0.2.8"], ["2001:db8::7"]),
+                (40025, ["192.0.2.7"], []),
+                (40026, [], ["2001:db8::7"]),
+            ):
+                rule = dict(port=port, owner="a" * 32, protocols=["tcp", "udp"], ipv4=ipv4, ipv6=ipv6)
+                host.nft(q.white_text(rule))
+                listing = host.run("nft", "-n", "list", "table", "inet", f"s5wl_{port}").stdout
+                self.assertEqual(q.white_spec(listing, port, saved=False), rule)
+                self.assertEqual(q.white_spec(q.white_text(rule), port, saved=True), rule)
 
     @unittest.skipUnless(os.environ.get("QIANyi_NFT_NETNS") == "1", "requires an isolated nftables namespace")
     def test_kernel_daily_history_uses_local_baselines(self):

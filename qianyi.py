@@ -161,7 +161,7 @@ ExecStart=/usr/sbin/nft -f /etc/jsh-whitelist/%i.nft
 WantedBy=sysinit.target
 """
 WHITE_RULE = re.compile(
-    r'(?:meta nfproto (ipv4|ipv6) )?iifname != "lo" (tcp|udp) dport (\d+) '
+    r'(?:meta nfproto (ipv4|ipv6|2|10) )?iifname != "lo" (tcp|udp) dport (\d+) '
     r'(?:(ip|ip6) saddr != (\{[^{}]*\}|\S+) )?drop(?: comment "jieshu-node:([0-9a-f]{32})")?'
 )
 
@@ -639,7 +639,10 @@ def white_spec(text, port, *, saved):
         require(match, f"端口 {port} 白名单有未识别的规则")
         family, protocol, destination, field, value, owner = match.groups()
         # nft may omit the redundant nfproto match when it prints an address predicate.
-        family = family or {"ip": "ipv4", "ip6": "ipv6"}.get(field)
+        if family is None:
+            family = {"ip": "ipv4", "ip6": "ipv6"}.get(field)
+        else:
+            family = {"2": "ipv4", "10": "ipv6"}.get(family, family)
         require(family is not None and int(destination) == port and (family, protocol) not in rules
                 and field in ((None, "ip") if family == "ipv4" else (None, "ip6")),
                 f"端口 {port} 白名单协议或地址族异常")

@@ -25,7 +25,7 @@
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $body = $client.DownloadData('https://raw.githubusercontent.com/liucong552-art/qianyi/main/qianyi.ps1')
         $hash = ([BitConverter]::ToString($sha256.ComputeHash($body))).Replace('-', '').ToLowerInvariant()
-        if ($hash -ne '4b33ea4a55017c93509b3ab97e5aea2abeeaa9fb5f027307f9a2a2e4d7c55b07') {
+        if ($hash -ne '95edbd85298e4ae87284c1607048ad9e53c67685fe2d85564c94a4ec3f27f33e') {
             throw '启动脚本校验失败，请重新打开 GitHub README 并复制最新命令。'
         }
     }
@@ -59,7 +59,7 @@ Windows 会用已有私钥分别登录两台 VPS，通过 SSH 把快照从源机
   trap 'exit 129' HUP
   curl --proto '=https' -fsSL --max-time 90 \
     https://raw.githubusercontent.com/liucong552-art/qianyi/main/qianyi.py -o "$d/qianyi.py"
-  printf '%s  %s\n' '388953798a7e675512a6a171f00a76a203fe6a50ea77907dc43a464ec51e698a' "$d/qianyi.py" | sha256sum -c -
+  printf '%s  %s\n' '05d0a03f7d973feee5f74ba269ad5fc2896a35c173bf5344a336f4b898c3b0c3' "$d/qianyi.py" | sha256sum -c -
   python3 -I -B "$d/qianyi.py" send
 )
 ```
