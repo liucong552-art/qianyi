@@ -14,6 +14,7 @@ import http.client
 import ipaddress
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import secrets
@@ -28,11 +29,11 @@ import sys
 import time
 from types import ModuleType
 from urllib.parse import parse_qs, unquote, urlsplit
-from urllib.request import urlopen
 from uuid import UUID
 
 
 FORMAT = 1
+BUNDLE_FORMAT = 2
 MAX_PACKET = 32 * 1024 * 1024
 MAX_STATE_FILE = 1024 * 1024
 SSH_FRAME = re.compile(rb"QYSSH1 ([1-9][0-9]{0,8}) ([0-9a-f]{64})\n")
@@ -55,7 +56,6 @@ MAIN_DEFAULTS = "/etc/default/vless-reality"
 JOURNAL = f"{STATE}/.qianyi-recovery.json"
 TRAFFIC_PROGRAM = "/usr/local/sbin/vless_traffic"
 TRAFFIC_SHA256 = "8aba583afe39c5c8ad21efa6c4b2616ef4f47080d5810484a194b3ea5979af49"
-TRAFFIC_URL = "https://raw.githubusercontent.com/liucong552-art/jieshu/3e1972393cd9e6f097b27b76f919a649def61ae4/traffic.py"
 TRAFFIC_TABLE = "vr_daily_traffic"
 TRAFFIC_UNITS = {
     "vless-traffic.service": """[Unit]
@@ -101,7 +101,6 @@ CIDR_TABLE = "jsh_cidrban"
 CIDR_STATE = "/etc/jsh-cidrban.nft"
 CIDR_UNIT = "jsh-cidrban.service"
 LEGACY_BAN_STATE = "/etc/jsh-ipban.nft"
-BAN_LOCKS = ("/run/jsh-ipban.lock", "/run/jsh-cidrban.lock")
 MAX_BANS = 4096
 CIDR_EMPTY = """table inet jsh_cidrban {
 	chain pre {
@@ -128,6 +127,8 @@ PROFILE = (
     f"{SBIN}/vless_cleanup_one.sh",
     f"{SBIN}/vless_temp_sub.sh",
 )
+PORT_PROFILE = "/usr/local/lib/jieshu-portstate.py"
+WG_MANAGER = f"{SBIN}/jieshu-wg"
 NAT_PROFILE = f"{SBIN}/vless_nat_preflight.sh"
 LEGACY = {
     "/root/jieshu_transfer.py": "f2b69aa4024671ea45f590028fe73b6b22c05ed8ec085046873b69a193a2df3f",
@@ -140,7 +141,28 @@ HEX = re.compile(r"[0-9a-f]{64}")
 FENCE = re.compile(r"qianyi_[0-9a-f]{16}")
 CIDR_RULE = re.compile(
     r'ip saddr (\S+) meta l4proto \{\s*([^}]+?)\s*\} th dport (\d+) '
-    r'counter(?: packets \d+ bytes \d+)? drop comment "jshcidr:(\d+):([^"]+)"'
+    r'counter(?: packets \d+ bytes \d+)? drop comment "jshcidr:(\d+):([^" ]+)'
+    r'(?: jieshu-node:([0-9a-f]{32}))?"'
+)
+OWNER = re.compile(r"[0-9a-f]{32}")
+WHITE_DIR = Path("/etc/jsh-whitelist")
+WHITE_TEMPLATE = "jsh-whitelist@.service"
+WHITE_SERVICE = """[Unit]
+Description=Jieshu IP whitelist %i
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=sysinit.target network-pre.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/nft delete table inet s5wl_%i
+ExecStart=/usr/sbin/nft -f /etc/jsh-whitelist/%i.nft
+[Install]
+WantedBy=sysinit.target
+"""
+WHITE_RULE = re.compile(
+    r'(?:meta nfproto (ipv4|ipv6) )?iifname != "lo" (tcp|udp) dport (\d+) '
+    r'(?:(ip|ip6) saddr != (\{[^{}]*\}|\S+) )?drop(?: comment "jieshu-node:([0-9a-f]{32})")?'
 )
 
 
@@ -494,11 +516,20 @@ def daily_guard_units(plan):
     return {"vless-traffic.service", "vless-traffic-shutdown.service"} if plan and plan["install"] else set()
 
 
-def ban_entry(port, network):
+def rule_owner(node):
+    if node.main:
+        return ""
+    created = node.meta.get("CREATE_EPOCH", "")
+    number(created, "CREATE_EPOCH", 1)
+    return sha("\0".join((node.tag, created, node.meta["UUID"])).encode())[:32]
+
+
+def ban_entry(port, network, owner=""):
+    require(isinstance(owner, str) and (not owner or OWNER.fullmatch(owner)), "黑名单实例归属无效")
     require(type(port) is int and 1 <= port <= 65535 and isinstance(network, str)
             and bool(re.fullmatch(r"[0-9.]+(?:/\d{1,2})?", network)), "黑名单条目格式无效")
     try:
-        return port, str(ipaddress.IPv4Network(network, strict=True))
+        return port, str(ipaddress.IPv4Network(network, strict=True)), owner
     except ValueError:
         raise MigrationError("黑名单包含无效的 IPv4 地址或网段") from None
 
@@ -507,9 +538,10 @@ def ban_entries(rows, ports):
     require(isinstance(rows, list) and len(rows) <= MAX_BANS, "黑名单清单超过大小限制或格式无效")
     result = set()
     for row in rows:
-        require(isinstance(row, list) and len(row) == 2, "黑名单清单格式无效")
+        require(isinstance(row, list) and len(row) in (2, 3), "黑名单清单格式无效")
         entry = ban_entry(*row)
         require(entry[0] in ports, f"黑名单包含本轮未迁移的端口 {entry[0]}")
+        require(entry not in result, "黑名单清单含重复条目")
         result.add(entry)
     return result
 
@@ -524,11 +556,11 @@ def cidr_entries(text):
     for line in lines[3:-2]:
         match = CIDR_RULE.fullmatch(line)
         require(match, "jsh_cidrban 有非标准规则，无法安全迁移")
-        address, protocols, port, label_port, network = match.groups()
+        address, protocols, port, label_port, network, owner = match.groups()
         proto = {value.strip() for value in protocols.split(",")}
-        entry = ban_entry(int(port), address)
+        entry = ban_entry(int(port), address, owner or "")
         require(proto in ({"tcp", "udp"}, {"6", "17"})
-                and entry == ban_entry(int(label_port), network) and entry not in result,
+                and entry == ban_entry(int(label_port), network, owner or "") and entry not in result,
                 "jsh_cidrban 的规则与标签不一致")
         result.add(entry)
     return result
@@ -551,16 +583,21 @@ def legacy_ban_entries(text):
     return result
 
 
-def cidr_rule(port, network):
+def ban_comment(port, network, owner):
+    suffix = f" jieshu-node:{owner}" if owner else ""
+    return f"jshcidr:{port}:{network}{suffix}"
+
+
+def cidr_rule(port, network, owner=""):
     return (f'ip saddr {network} meta l4proto {{ tcp, udp }} th dport {port} counter drop '
-            f'comment "jshcidr:{port}:{network}"')
+            f'comment "{ban_comment(port, network, owner)}"')
 
 
 def extend_cidr_state(previous, additions):
     text = CIDR_EMPTY if previous is None else previous.decode("utf-8")
     lines = text.splitlines(keepends=True)
     closing = [index for index, line in enumerate(lines) if line.strip() == "}"][-2]
-    rules = [f"\t\t{cidr_rule(port, network)}\n" for port, network in sorted(additions)]
+    rules = [f"\t\t{cidr_rule(*entry)}\n" for entry in sorted(additions)]
     lines[closing:closing] = rules
     result = "".join(lines).encode()
     require(len(result) <= MAX_STATE_FILE, "目标黑名单配置超过大小限制")
@@ -579,22 +616,123 @@ def ban_plan_state(plan, ports):
     return previous, before, additions
 
 
+def white_spec(text, port, *, saved):
+    table = f"s5wl_{port}"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    chain = "type filter hook input priority -30; policy accept;"
+    if saved:
+        require(lines[:2] == [f"add table inet {table}", f"add chain inet {table} input {{ {chain} }}"],
+                f"端口 {port} 白名单持久文件不是原生格式")
+        prefix = f"add rule inet {table} input "
+        require(all(line.startswith(prefix) for line in lines[2:]), f"端口 {port} 白名单含未知命令")
+        rows = [line.removeprefix(prefix) for line in lines[2:]]
+    else:
+        require(lines[:2] == [f"table inet {table} {{", "chain input {"]
+                and len(lines) >= 5 and lines[-2:] == ["}", "}"]
+                and lines[2].replace("filter - 30;", "-30;") == chain,
+                f"端口 {port} 白名单运行表不是原生格式")
+        rows = lines[3:-2]
+    rules = {}
+    owners = set()
+    for row in rows:
+        match = WHITE_RULE.fullmatch(row)
+        require(match, f"端口 {port} 白名单有未识别的规则")
+        family, protocol, destination, field, value, owner = match.groups()
+        # nft may omit the redundant nfproto match when it prints an address predicate.
+        family = family or {"ip": "ipv4", "ip6": "ipv6"}.get(field)
+        require(family is not None and int(destination) == port and (family, protocol) not in rules
+                and field in ((None, "ip") if family == "ipv4" else (None, "ip6")),
+                f"端口 {port} 白名单协议或地址族异常")
+        address_type = ipaddress.IPv4Address if family == "ipv4" else ipaddress.IPv6Address
+        addresses = [] if value is None else value.strip("{} ").split(",")
+        require(all("%" not in address for address in addresses), f"端口 {port} 白名单含作用域地址")
+        rules[family, protocol] = sorted({str(address_type(address.strip())) for address in addresses})
+        owners.add(owner or "")
+    protocols = sorted({protocol for _, protocol in rules})
+    require(len(owners) == 1 and protocols
+            and set(rules) == {(family, proto) for family in ("ipv4", "ipv6") for proto in protocols}
+            and all(rules[family, proto] == rules[family, protocols[0]] for family, proto in rules),
+            f"端口 {port} 白名单的归属或协议不明")
+    ipv4, ipv6 = (rules[family, protocols[0]] for family in ("ipv4", "ipv6"))
+    require(ipv4 or ipv6, f"端口 {port} 白名单地址为空")
+    return dict(port=port, owner=owners.pop(), protocols=protocols, ipv4=ipv4, ipv6=ipv6)
+
+
+def white_payload(rows, nodes):
+    owners = {node.port: rule_owner(node) for node in nodes}
+    require(isinstance(rows, list) and len(rows) <= len(owners), "白名单清单格式无效")
+    result = {}
+    for row in rows:
+        require(isinstance(row, dict)
+                and set(row) == {"port", "owner", "protocols", "ipv4", "ipv6", "active", "persistent"},
+                "白名单条目格式无效")
+        port, owner = row["port"], row["owner"]
+        require(type(port) is int and port in owners and port not in result
+                and (owner == "" or owner == owners[port])
+                and type(row["active"]) is bool and type(row["persistent"]) is bool
+                and (row["active"] or row["persistent"])
+                and row["protocols"] in (["tcp"], ["udp"], ["tcp", "udp"]),
+                "白名单的实例归属或状态无效")
+        for field, address_type in (("ipv4", ipaddress.IPv4Address), ("ipv6", ipaddress.IPv6Address)):
+            addresses = row[field]
+            require(isinstance(addresses, list) and len(addresses) <= MAX_BANS
+                    and all(isinstance(a, str) and "%" not in a and str(address_type(a)) == a for a in addresses)
+                    and sorted(set(addresses)) == addresses, "白名单地址格式无效")
+        require(row["ipv4"] or row["ipv6"], "白名单地址为空")
+        result[port] = row
+    return result
+
+
+def white_text(rule):
+    port = rule["port"]
+    table = f"s5wl_{port}"
+    note = f' comment "jieshu-node:{rule["owner"]}"' if rule["owner"] else ""
+    lines = [f"add table inet {table}",
+             f"add chain inet {table} input {{ type filter hook input priority -30; policy accept; }}"]
+    for proto in rule["protocols"]:
+        for family, source in (("ipv4", "ip"), ("ipv6", "ip6")):
+            addresses = rule[family]
+            exception = f"{source} saddr != {{ {', '.join(addresses)} }} " if addresses else ""
+            lines.append(f'add rule inet {table} input meta nfproto {family} iifname != "lo" '
+                         f'{proto} dport {port} {exception}drop{note}')
+    return "\n".join(lines) + "\n"
+
+
+def white_path(port):
+    return WHITE_DIR / f"{port}.nft"
+
+
+def white_link(port):
+    return Path(SYSTEMD) / "sysinit.target.wants" / f"jsh-whitelist@{port}.service"
+
+
 def decode_bundle(packet):
     bundle = decode_json(packet)
-    fields = {"format", "profile", "nodes", "origin"}
-    require(isinstance(bundle, dict) and set(bundle) - {"blacklist", "daily"} == fields
-            and bundle["format"] == FORMAT and isinstance(bundle["origin"], str) and HEX.fullmatch(bundle["origin"]),
+    fields = {"format", "profile", "xray", "nodes", "origin"}
+    require(isinstance(bundle, dict) and set(bundle) - {"blacklist", "whitelist", "daily"} == fields
+            and bundle["format"] == BUNDLE_FORMAT and isinstance(bundle["origin"], str) and HEX.fullmatch(bundle["origin"]),
             "迁移包版本不支持")
     require(isinstance(bundle["nodes"], list) and 1 <= len(bundle["nodes"]) <= 512
             and isinstance(bundle["profile"], dict), "迁移包结构无效")
+    xray = bundle["xray"]
+    require(isinstance(xray, dict) and set(xray) == {"version", "arch", "sha256"}
+            and all(isinstance(value, str) for value in xray.values())
+            and re.fullmatch(r"[0-9][A-Za-z0-9.+-]{0,40}", xray["version"])
+            and re.fullmatch(r"[A-Za-z0-9_+-]{1,24}", xray["arch"])
+            and HEX.fullmatch(xray["sha256"]), "迁移包 Xray 身份无效")
     nodes = [parse_node(item) for item in bundle["nodes"]]
     unique_nodes(nodes)
     require(any(n.main for n in nodes), "迁移包缺少 443 主节点")
-    bans = ban_entries(bundle.get("blacklist", []), {node.port for node in nodes})
+    ports = {node.port for node in nodes}
+    bans = ban_entries(bundle.get("blacklist", []), ports)
+    owners = {node.port: rule_owner(node) for node in nodes}
+    require(all(not owner or owner == owners[port] for port, _, owner in bans),
+            "迁移包黑名单的实例归属不符")
     daily = bundle.get("daily")
     if daily is not None:
         validate_daily_payload(daily, nodes)
-    return bundle["origin"], bundle["profile"], nodes, bans, daily
+    whites = white_payload(bundle.get("whitelist", []), nodes)
+    return bundle["origin"], bundle["profile"], xray, nodes, bans, whites, daily
 
 
 def plan_nodes(incoming, current):
@@ -732,8 +870,8 @@ class Host:
     def policy_lock(self):
         return self.lock("portquota.lock", "iplimit.lock")
 
-    def blacklist_lock(self):
-        return self.lock(*BAN_LOCKS)
+    def access_lock(self):
+        return self.lock("/run/lock/jieshu-ports.lock")
 
     def native(self, script, *args):
         preamble = f"""set -Eeuo pipefail
@@ -744,10 +882,23 @@ source {LIB}/iplimit-lib.sh
                         env={"VR_TEMP_LOCK_HELD": "1", "VR_PQ_LOCK_HELD": "1", "VR_IL_LOCK_HELD": "1"}).stdout.strip()
 
     def profile(self, nat):
-        paths = (*PROFILE, NAT_PROFILE) if nat else PROFILE
-        result = {path: sha(secure_read(path)) for path in paths}
-        require(os.access(XRAY, os.X_OK), "目标机缺少可执行 Xray")
-        return result
+        paths = (*PROFILE, PORT_PROFILE)
+        if nat:
+            paths += (NAT_PROFILE, WG_MANAGER, f"{SBIN}/wg_nat_guard.sh")
+        return {path: sha(secure_read(path)) for path in paths}
+
+    def xray_identity(self):
+        require(Path(XRAY).resolve() == Path(XRAY) and os.access(XRAY, os.X_OK),
+                "缺少标准位置的可执行 Xray")
+        output = self.run(XRAY, "version").stdout.splitlines()
+        match = re.match(r"^Xray ([0-9][A-Za-z0-9.+-]*)\s", output[0]) if output else None
+        require(match, "无法读取 Xray 实际版本")
+        with open(XRAY, "rb") as binary:
+            # Python 3.10 has no hashlib.file_digest.
+            digest = hashlib.sha256()
+            for block in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(block)
+        return {"version": match[1], "arch": platform.machine(), "sha256": digest.hexdigest()}
 
     def identity(self):
         raw = secure_read("/etc/machine-id").strip()
@@ -841,7 +992,15 @@ source {LIB}/iplimit-lib.sh
             node = nodes.get(port)
             require(node is not None and self.owns(node.unit, pids),
                     f"端口 {port} 被其他服务占用，拒绝停止或覆盖")
+            self.check_xray_processes(port, pids)
         return listeners
+
+    def check_xray_processes(self, port, pids):
+        for pid in pids:
+            executable = Path(f"/proc/{pid}/exe")
+            require(executable.exists() and executable.resolve() == Path(XRAY)
+                    and executable.samefile(XRAY),
+                    f"端口 {port} 运行的可执行文件与当前 Xray 不一致")
 
     def capture_quota(self, node):
         if node.quota is None:
@@ -903,15 +1062,35 @@ source {LIB}/iplimit-lib.sh
         return {item["table"]["name"] for item in data["nftables"]
                 if "table" in item and item["table"].get("family") == "inet"}
 
-    def check_optional_policies(self, ports):
+    def check_optional_policies(self, ports, *, source=False):
         tables = self.tables()
-        paused = {port for port in ports if f"pause_vless_{port}" in tables}
+        paused = {port for port in ports if f"pause_vless_{port}" in tables
+                  or exists(f"/var/lib/jieshu/node-pauses/{port}")}
+        require(not paused, f"待迁端口有暂停或封禁策略，请先处理 {sorted(paused)}")
+        if source:
+            return
         bandwidth = {port for port in ports if exists(f"/var/lib/portbw/ports/{port}.json")}
         if "pbw_policy" in tables:
             raw = self.run("nft", "-n", "list", "table", "inet", "pbw_policy").stdout
             bandwidth |= ports & {int(port) for port in re.findall(r'comment "pbw-(\d+)-', raw)}
-        require(not (paused or bandwidth),
-                f"待迁端口有独立策略，须先单独处理。暂停 {sorted(paused)}，portbw {sorted(bandwidth)}")
+        require(not bandwidth, f"无法确认目标旧版限速归属，须先单独处理 {sorted(bandwidth)}")
+        state = "/var/lib/portbw-tbf/policies.json"
+        policies = decode_json(secure_read(state))["ports"] if exists(state) else {}
+        inspect = """import json,runpy,sys
+ports = runpy.run_path(sys.argv[1])["inspect_ports"]()
+print(json.dumps({port: sorted(ports.get(port, ())) for port in map(int, sys.argv[2:])}))"""
+        reasons = decode_json(self.run("python3", "-I", "-c", inspect, PORT_PROFILE, *sorted(ports)).stdout)
+        for port in ports:
+            rule = policies.get(str(port), {})
+            require(isinstance(rule, dict) and not rule.get("owner"),
+                    f"目标端口 {port} 有实例归属的限速策略，须先处理")
+            managed = {"VLESS 节点", "系统监听", "quota", "iplimit", "vr_pq", "vr_iplimit",
+                       "白名单持久化配置", "白名单开机恢复", f"s5wl_{port}",
+                       "jsh_cidrban", "jsh-cidrban.nft"}
+            if str(port) in policies:
+                managed.update(("TBF 策略", "TBF 内核 IFB", "TBF 内核过滤规则"))
+            unknown = set(reasons[str(port)]) - managed
+            require(not unknown, f"目标端口 {port} 有其他资源或归属未知：{', '.join(sorted(unknown))}")
 
     def active_cidrs(self):
         if CIDR_TABLE not in self.tables():
@@ -919,23 +1098,18 @@ source {LIB}/iplimit-lib.sh
         raw = self.run("nft", "-n", "list", "table", "inet", CIDR_TABLE).stdout
         return cidr_entries(raw)
 
-    def source_blacklist(self, ports):
-        # A read-only snapshot can reuse existing locks without creating files.
-        with self.lock(*(path for path in BAN_LOCKS if exists(path))):
-            entries = self.active_cidrs() or set()
-            if exists(CIDR_STATE):
-                entries |= cidr_entries(secure_read(CIDR_STATE).decode("utf-8"))
-            if "jsh_ipban" in self.tables():
-                raw = self.run("nft", "-n", "list", "set", "inet", "jsh_ipban", "banned").stdout
-                entries |= legacy_ban_entries(raw)
-            if exists(LEGACY_BAN_STATE):
-                entries |= legacy_ban_entries(secure_read(LEGACY_BAN_STATE).decode("utf-8"))
-        return {entry for entry in entries if entry[0] in ports}
-
-    def prepare_blacklist(self, requested):
+    def read_blacklist(self, ports):
         state_path, unit_path = blacklist_files()
         active = self.active_cidrs()
         previous = secure_read(state_path) if exists(state_path) else None
+        legacy = set()
+        if "jsh_ipban" in self.tables():
+            raw = self.run("nft", "-n", "list", "set", "inet", "jsh_ipban", "banned").stdout
+            legacy |= legacy_ban_entries(raw)
+        if exists(LEGACY_BAN_STATE):
+            legacy |= legacy_ban_entries(secure_read(LEGACY_BAN_STATE).decode("utf-8"))
+        require(not any(entry[0] in ports for entry in legacy),
+                "待迁端口仍有旧版 jsh_ipban 规则，请先通过原生管理入口整理")
         if active is None:
             require(previous is None and not exists(unit_path)
                     and self.property(CIDR_UNIT, "LoadState") == "not-found",
@@ -947,23 +1121,43 @@ source {LIB}/iplimit-lib.sh
                     and self.property(CIDR_UNIT, "FragmentPath") == str(unit_path)
                     and not self.property(CIDR_UNIT, "DropInPaths") and self.enabled(CIDR_UNIT),
                     "目标黑名单恢复服务不是标准且已启用的 jieshu 服务")
-        additions = requested - (active or set())
+        return previous, active or set()
+
+    def source_blacklist(self, by_port):
+        _, active = self.read_blacklist(set(by_port))
+        entries = {entry for entry in active if entry[0] in by_port}
+        require(all(not owner or owner == rule_owner(by_port[port]) for port, _, owner in entries),
+                "源机黑名单实例归属异常")
+        return entries
+
+    def prepare_blacklist(self, requested, ports):
+        previous, active = self.read_blacklist(ports)
+        require(not any(port in ports and owner for port, _, owner in active),
+                "目标待迁端口已有节点专属黑名单，请通过原生管理入口处理冲突")
+        existing = {entry[:2]: entry[2] for entry in active}
+        require(all((port, network) not in existing or existing[port, network] == owner
+                    for port, network, owner in requested),
+                "目标已有相同网段、不同归属的黑名单")
+        additions = requested - active
         if not additions:
             return None
-        for path in (state_path, unit_path):
+        for path in blacklist_files():
             require(path.resolve() == path and not exists(pending_file(path)),
                     f"目标黑名单路径异常 {path}")
-        udp_ports = set()
-        for line in self.run("ss", "-H", "-aun").stdout.splitlines():
-            columns = line.split()
-            port = columns[3].rpartition(":")[2] if len(columns) >= 4 else ""
-            if port.isdecimal():
-                udp_ports.add(int(port))
-        conflicts = udp_ports & {port for port, _ in additions}
+        conflicts = self.udp_ports() & {entry[0] for entry in additions}
         require(not conflicts, f"目标机有 UDP 服务占用黑名单端口 {sorted(conflicts)}")
         extend_cidr_state(previous, additions)
         return {"previous": None if previous is None else base64.b64encode(previous).decode(),
                 "entries": [list(entry) for entry in sorted(additions)]}
+
+    def udp_ports(self):
+        ports = set()
+        for line in self.run("ss", "-H", "-aun").stdout.splitlines():
+            columns = line.split()
+            port = columns[3].rpartition(":")[2] if len(columns) >= 4 else ""
+            if port.isdecimal():
+                ports.add(int(port))
+        return ports
 
     def apply_blacklist(self, plan, ports):
         previous, _, additions = ban_plan_state(plan, ports)
@@ -1018,7 +1212,7 @@ source {LIB}/iplimit-lib.sh
     def remove_blacklist_rules(self, entries):
         if not entries:
             return
-        comments = {f"jshcidr:{port}:{network}" for port, network in entries}
+        comments = {ban_comment(*entry) for entry in entries}
         result = decode_json(self.run("nft", "-j", "-a", "list", "chain", "inet", CIDR_TABLE, "pre").stdout)
         handles = {}
         for item in result["nftables"]:
@@ -1031,6 +1225,113 @@ source {LIB}/iplimit-lib.sh
                 handles[comment] = handle
         require(set(handles) == comments, "无法确认本轮新增黑名单规则")
         self.nft("\n".join(f"delete rule inet {CIDR_TABLE} pre handle {handle}" for handle in handles.values()))
+
+    def read_white(self, port, tables):
+        path = white_path(port)
+        link = white_link(port)
+        table = f"s5wl_{port}"
+        active = table in tables
+        persistent = exists(path)
+        template = Path(SYSTEMD) / WHITE_TEMPLATE
+        require(persistent == exists(link) and (not persistent or link.is_symlink()
+                and link.resolve() == template and normalized_unit(secure_read(template).decode()) == normalized_unit(WHITE_SERVICE)),
+                f"端口 {port} 白名单持久化归属异常")
+        live = white_spec(self.run("nft", "-n", "list", "table", "inet", table).stdout, port,
+                          saved=False) if active else None
+        saved = white_spec(secure_read(path).decode(), port, saved=True) if persistent else None
+        require(not (live and saved) or live == saved, f"端口 {port} 白名单运行与持久状态不一致")
+        if live or saved:
+            return dict(live or saved, active=active, persistent=persistent)
+        return None
+
+    def source_whitelist(self, by_port):
+        tables = self.tables()
+        result = []
+        for port, node in by_port.items():
+            rule = self.read_white(port, tables)
+            if rule:
+                require(not rule["owner"] or rule["owner"] == rule_owner(node), f"端口 {port} 白名单实例归属异常")
+                result.append(rule)
+        return result
+
+    def prepare_white(self, requested, nodes):
+        tables = self.tables()
+        additions = []
+        for node in nodes:
+            current = self.read_white(node.port, tables)
+            incoming = requested.get(node.port)
+            if incoming and incoming["owner"]:
+                incoming = dict(incoming, owner=rule_owner(node))
+            if current is not None:
+                require(not current["owner"] and (incoming is None or incoming == current),
+                        f"目标端口 {node.port} 白名单实例归属或规则冲突")
+            elif incoming:
+                additions.append(incoming)
+        if not additions:
+            return None
+        udp_ports = self.udp_ports()
+        for rule in additions:
+            port = rule["port"]
+            require("udp" not in rule["protocols"] or port not in udp_ports,
+                    f"目标端口 {port} 有 UDP 服务，迁入白名单会影响该服务")
+            path = white_path(port)
+            require(path.resolve() == path and not exists(pending_file(path)), f"端口 {port} 白名单路径异常")
+        template = Path(SYSTEMD) / WHITE_TEMPLATE
+        require(template.resolve() == template and not exists(pending_file(template)),
+                "目标白名单服务模板路径异常")
+        present = exists(template)
+        if present:
+            require(normalized_unit(secure_read(template).decode()) == normalized_unit(WHITE_SERVICE),
+                    "目标白名单服务模板不是原生格式")
+        return {"entries": additions, "template_present": present}
+
+    def apply_white(self, plan):
+        template = Path(SYSTEMD) / WHITE_TEMPLATE
+        if any(rule["persistent"] for rule in plan["entries"]) and not plan["template_present"]:
+            write_file(template, WHITE_SERVICE.encode(), 0o644)
+            self.sys("daemon-reload")
+        for rule in plan["entries"]:
+            port = rule["port"]
+            text = white_text(rule)
+            if rule["active"]:
+                self.nft(text)
+            if rule["persistent"]:
+                WHITE_DIR.mkdir(mode=0o700, exist_ok=True)
+                write_file(white_path(port), text.encode())
+                self.sys("enable", white_link(port).name)
+        self.verify_white(plan)
+
+    def verify_white(self, plan):
+        tables = self.tables()
+        for rule in plan["entries"]:
+            port = rule["port"]
+            require(self.read_white(port, tables) == rule, f"端口 {port} 白名单未完整迁入")
+
+    def restore_white(self, plan):
+        tables = self.tables()
+        template = Path(SYSTEMD) / WHITE_TEMPLATE
+        for rule in plan["entries"]:
+            port = rule["port"]
+            path = white_path(port)
+            link = white_link(port)
+            table = f"s5wl_{port}"
+            expected = {k: v for k, v in rule.items() if k not in {"active", "persistent"}}
+            if exists(path):
+                require(white_spec(secure_read(path).decode(), port, saved=True) == expected,
+                        f"端口 {port} 白名单持久配置已变更")
+            if table in tables:
+                live = self.run("nft", "-n", "list", "table", "inet", table).stdout
+                require(white_spec(live, port, saved=False) == expected, f"端口 {port} 白名单运行规则已变更")
+                self.nft(f"delete table inet {table}")
+            if exists(link):
+                require(link.is_symlink() and link.resolve() == template, f"端口 {port} 白名单恢复服务归属异常")
+                self.sys("disable", link.name)
+            remove_file(path)
+        if not plan["template_present"] and exists(template):
+            require(secure_read(template) == WHITE_SERVICE.encode(), "白名单模板出现外部修改")
+            require(not list(template.parent.glob("*.wants/jsh-whitelist@*.service")), "白名单模板已被外部规则使用")
+            remove_file(template)
+            self.sys("daemon-reload")
 
     def adapt_nat(self, node):
         if not node.nat:
@@ -1069,10 +1370,17 @@ source {LIB}/iplimit-lib.sh
         path = self.work / "check.json"
         try:
             write_file(path, encode_json(node.config))
-            result = self.run(XRAY, "run", "-test", "-config", path, check=False)
-            require(result.returncode == 0, f"端口 {node.port} 的 Xray 配置校验失败")
+            configs = [path]
+            if node.nat:
+                runtime = self.work / "check.nat.json"
+                self.run(WG_MANAGER, "proxy-config", path, runtime, node.meta["MARK"])
+                configs.append(runtime)
+            for config in configs:
+                result = self.run(XRAY, "run", "-test", "-config", config, check=False)
+                require(result.returncode == 0, f"端口 {node.port} 的 Xray 配置校验失败")
         finally:
             path.unlink(missing_ok=True)
+            (self.work / "check.nat.json").unlink(missing_ok=True)
 
     def nft(self, commands):
         self.run("nft", "-f", "-", input_data=commands + "\n")
@@ -1211,27 +1519,14 @@ fi""", node.port, "main" if node.main else "temp", node.family)
         return payload
 
     def prepare_daily(self, daily, incoming, nodes):
-        installed = exists(TRAFFIC_PROGRAM)
-        if installed:
-            program = secure_read(TRAFFIC_PROGRAM)
-        else:
-            require(not exists(daily_path()) and TRAFFIC_TABLE not in self.tables(),
-                    "目标机有每日流量残留但缺少原生统计程序，请先检查")
-            for name in TRAFFIC_UNITS:
-                path = Path(SYSTEMD) / name
-                require(not exists(path) and not exists(path.parent / f"{name}.d")
-                        and self.property(name, "LoadState") == "not-found",
-                        f"目标机已有无法归属的每日流量服务 {name}")
-            try:
-                with urlopen(TRAFFIC_URL, timeout=25) as response:
-                    program = response.read(MAX_STATE_FILE + 1)
-            except OSError:
-                raise MigrationError("目标机下载原生每日流量组件失败，请检查 GitHub 网络") from None
+        require(exists(TRAFFIC_PROGRAM), "目标机需先通过 jieshu 安装原生每日流量组件")
+        program = secure_read(TRAFFIC_PROGRAM)
         self.daily_module(program)
-        paths = daily_files() if not installed else {daily_path()}
-        for path in paths:
-            require(path.resolve() == path and not exists(pending_file(path)),
-                    f"每日流量路径异常或有未完成写入 {path}")
+        require(self.enabled("vless-traffic.timer") and self.active("vless-traffic.timer"),
+                "目标机原生每日流量定时器未启用或未运行")
+        path = daily_path()
+        require(path.resolve() == path and not exists(pending_file(path)),
+                f"每日流量路径异常或有未完成写入 {path}")
         records = {}
         for original, node in zip(incoming, nodes, strict=True):
             if original.tag in daily["users"]:
@@ -1239,7 +1534,7 @@ fi""", node.port, "main" if node.main else "temp", node.family)
                 record.update(tag=node.tag, port=node.port, key=daily_key(node))
                 records[node.tag] = record
         validate_daily_records(records, nodes)
-        return {"install": not installed, "directory_created": not daily_path().parent.exists(),
+        return {"install": False, "directory_created": False,
                 "program": base64.b64encode(program).decode(), "incoming": records, "before": {}}
 
     def capture_daily_before(self, plan, old):
@@ -1266,10 +1561,6 @@ fi""", node.port, "main" if node.main else "temp", node.family)
         module.save_state(daily_path(), state)
 
     def apply_daily(self, plan):
-        if plan["install"]:
-            write_file(TRAFFIC_PROGRAM, base64.b64decode(plan["program"], validate=True), 0o755)
-            for name, content in TRAFFIC_UNITS.items():
-                write_file(Path(SYSTEMD) / name, content.encode(), 0o644)
         self.merge_daily(plan, plan["incoming"])
         self.verify_daily(plan)
 
@@ -1335,7 +1626,7 @@ fi""", node.port, "main" if node.main else "temp", node.family)
 
 
 def source_bundle(host):
-    with host.temp_lock(), host.policy_lock():
+    with host.temp_lock(), host.access_lock(), host.policy_lock():
         require(not exists(JOURNAL) and not exists(pending_file(Path(JOURNAL))),
                 "本机还有未完成的接管，请先运行 recover")
         current = host.inventory()
@@ -1343,7 +1634,7 @@ def source_bundle(host):
         nodes = [host.read_node(entry) for entry in current.values()
                  if entry.main or entry.expiry > now]
         by_port = {node.port: node for node in nodes}
-        host.check_optional_policies(set(by_port))
+        host.check_optional_policies(set(by_port), source=True)
         listeners = host.inspect_owners(set(by_port), by_port)
         for node in nodes:
             host.check_unit(node)
@@ -1352,11 +1643,15 @@ def source_bundle(host):
             host.policy_state(node)
             host.capture_quota(node)
         profile = host.profile(any(node.nat for node in nodes))
-        blacklist = host.source_blacklist(set(by_port))
+        blacklist = host.source_blacklist(by_port)
+        whitelist = host.source_whitelist(by_port)
+        white_payload(whitelist, nodes)
         daily = host.source_daily(nodes)
         require(len(blacklist) <= MAX_BANS, "待迁黑名单条目超过大小限制")
-        packet = encode_json({"format": FORMAT, "origin": host.identity(), "profile": profile,
-                              "nodes": [asdict(node) for node in nodes], "blacklist": sorted(blacklist), "daily": daily})
+        packet = encode_json({"format": BUNDLE_FORMAT, "origin": host.identity(), "profile": profile,
+                              "xray": host.xray_identity(),
+                              "nodes": [asdict(node) for node in nodes], "blacklist": sorted(blacklist),
+                              "whitelist": whitelist, "daily": daily})
         require(len(packet) <= MAX_PACKET and len(nodes) <= 512, "节点数量或迁移包超过限制")
         return packet
 
@@ -1374,7 +1669,7 @@ def journal_write(tx):
 def journal_read():
     data = decode_json(secure_read(JOURNAL, MAX_PACKET * 2))
     fields = {"format", "fence", "phase", "new", "old", "defaults", "main_subscription"}
-    require(isinstance(data, dict) and set(data) - {"blacklist", "daily"} == fields
+    require(isinstance(data, dict) and set(data) - {"blacklist", "whitelist", "daily"} == fields
             and data["format"] == FORMAT and isinstance(data["fence"], str) and FENCE.fullmatch(data["fence"])
             and data["phase"] in {"prepare", "restore", "rollback_done", "publish"}
             and isinstance(data["old"], list) and isinstance(data["new"], list), "恢复文件格式不支持")
@@ -1392,6 +1687,11 @@ def journal_read():
         base64.b64decode(data[key], validate=True)
     if "blacklist" in data:
         ban_plan_state(data["blacklist"], {node.port for node in new})
+    if "whitelist" in data:
+        white = data["whitelist"]
+        require(isinstance(white, dict) and set(white) == {"entries", "template_present"}
+                and type(white["template_present"]) is bool and white["entries"], "白名单恢复记录无效")
+        white_payload(white["entries"], new)
     if "daily" in data:
         validate_daily_plan(data["daily"], new, [node for _, node in old])
     return data
@@ -1410,10 +1710,13 @@ def transaction_files(nodes):
     return paths
 
 
-def clean_pending(nodes, table, *, blacklist=False, daily=None):
+def clean_pending(nodes, table, *, blacklist=False, whitelist=None, daily=None):
     paths = transaction_files(nodes) | {permit_file(table)}
     if blacklist:
         paths.update(blacklist_files())
+    if whitelist is not None:
+        paths.update(white_path(rule["port"]) for rule in whitelist["entries"])
+        paths.add(Path(SYSTEMD) / WHITE_TEMPLATE)
     if daily is not None:
         paths.update(daily_files() if daily["install"] else {daily_path()})
         paths.update(guard_file(unit) for unit in daily_guard_units(daily))
@@ -1450,9 +1753,10 @@ def restore_target(host, tx, *, recovering=False):
     ports = {node.port for node in new}
     units = {node.unit for node in new + old}
     blacklist = tx.get("blacklist")
+    whitelist = tx.get("whitelist")
     daily = tx.get("daily")
     guarded = units | daily_guard_units(daily)
-    clean_pending(new + old, tx["fence"], blacklist=blacklist is not None, daily=daily)
+    clean_pending(new + old, tx["fence"], blacklist=blacklist is not None, whitelist=whitelist, daily=daily)
     if tx["phase"] == "restore":
         if tx["fence"] not in host.tables():
             host.fence(tx["fence"], ports)
@@ -1464,6 +1768,8 @@ def restore_target(host, tx, *, recovering=False):
                 host.sys("disable", node.unit)
         if blacklist is not None:
             host.restore_blacklist(blacklist, ports)
+        if whitelist is not None:
+            host.restore_white(whitelist)
         with host.policy_lock():
             host.clear_policies(ports)
             host.remove_temp_nodes(new + old)
@@ -1502,7 +1808,11 @@ def publish_target(host, tx, *, recovering=False):
     daily = tx.get("daily")
     if recovering:
         blacklist = tx.get("blacklist")
-        clean_pending(nodes + [node for _, node in old], tx["fence"], blacklist=blacklist is not None, daily=daily)
+        whitelist = tx.get("whitelist")
+        clean_pending(nodes + [node for _, node in old], tx["fence"], blacklist=blacklist is not None,
+                      whitelist=whitelist, daily=daily)
+        if whitelist is not None:
+            host.verify_white(whitelist)
         if blacklist is not None:
             host.verify_blacklist(blacklist, {node.port for node in nodes})
         live = [node for node in nodes if not expired(node)]
@@ -1523,13 +1833,20 @@ def publish_target(host, tx, *, recovering=False):
 
 
 def apply_bundle(host, packet):
-    origin, profile, all_incoming, all_bans, daily = decode_bundle(packet)
-    with host.temp_lock(), (host.blacklist_lock() if all_bans else contextlib.nullcontext()):
+    origin, profile, xray, all_incoming, all_bans, all_whites, daily = decode_bundle(packet)
+    with host.temp_lock(), host.access_lock():
         require(not exists(JOURNAL) and not exists(pending_file(Path(JOURNAL))),
                 "目标机还有未完成的接管，请先运行 recover")
         require(origin != host.identity(), "源机和目标机 machine-id 相同，请核对两台机器")
-        require(profile == host.profile(any(node.nat for node in all_incoming)),
-                "两端 jieshu 运行库版本不一致，请先对齐")
+        actual = host.xray_identity()
+        require(actual["version"] == xray["version"],
+                f"Xray 实际版本不一致（源 {xray['version']}，目标 {actual['version']}）")
+        require(actual["arch"] != xray["arch"] or actual["sha256"] == xray["sha256"],
+                f"Xray 二进制 SHA-256 不一致（{actual['arch']}，源 {xray['sha256']}，目标 {actual['sha256']}）")
+        installed = host.profile(any(node.nat for node in all_incoming))
+        different = sorted(path for path in installed.keys() | profile.keys()
+                           if installed.get(path) != profile.get(path))
+        require(not different, f"两端 jieshu 运行代码不一致：{', '.join(different)}")
         now = int(time.time())
         incoming = [node for node in all_incoming if not expired(node, now)]
         if len(incoming) != len(all_incoming):
@@ -1537,8 +1854,17 @@ def apply_bundle(host, packet):
         host.legacy()
         current = host.inventory()
         nodes, conflicts = plan_nodes(incoming, current)
+        for node in nodes:
+            previous = conflicts.get(node.port)
+            if previous is not None:
+                same_identity = (UUID(node.meta["UUID"]) == UUID(previous.meta["UUID"])
+                                 and (node.main or node.meta.get("CREATE_EPOCH") == previous.meta.get("CREATE_EPOCH")))
+                require(not same_identity,
+                        f"目标端口 {node.port} 已有同一节点实例，拒绝重复导入以保护新增用量")
         ports = {node.port for node in nodes}
-        requested_bans = {entry for entry in all_bans if entry[0] in ports}
+        planned = {node.port: node for node in nodes}
+        requested_bans = {(port, network, rule_owner(planned[port]) if owner else "")
+                          for port, network, owner in all_bans if port in ports}
         daily_plan = host.prepare_daily(daily, incoming, nodes) if daily is not None else None
         for node in nodes:
             if node.main:
@@ -1557,7 +1883,8 @@ def apply_bundle(host, packet):
             old_by_port = {node.port: node for node in old}
             old_by_unit = {node.unit: node for node in old}
             host.inspect_owners(ports, old_by_port)
-            blacklist = host.prepare_blacklist(requested_bans) if requested_bans else None
+            blacklist = host.prepare_blacklist(requested_bans, ports)
+            whitelist = host.prepare_white(all_whites, nodes)
             paths = {path for node in old for path in node.paths().values()}
             for node in old:
                 host.check_unit(node)
@@ -1589,6 +1916,8 @@ def apply_bundle(host, packet):
                   main_subscription=base64.b64encode(old_subscription).decode())
         if blacklist is not None:
             tx["blacklist"] = blacklist
+        if whitelist is not None:
+            tx["whitelist"] = whitelist
         if daily_plan is not None:
             tx["daily"] = daily_plan
         journal_write(tx)
@@ -1622,6 +1951,8 @@ def apply_bundle(host, packet):
             if blacklist is not None:
                 host.apply_blacklist(blacklist, ports)
                 host.verify_blacklist(blacklist, ports)
+            if whitelist is not None:
+                host.apply_white(whitelist)
             if daily_plan is not None:
                 host.apply_daily(daily_plan)
             host.sys("daemon-reload")
@@ -1654,12 +1985,14 @@ def apply_bundle(host, packet):
         print(f"目标已接管 443，替换 {len(old) - 1} 个临时节点，新增 {len(nodes) - len(old)} 个临时节点。", flush=True)
         if requested_bans:
             print(f"已接续 {len(requested_bans)} 条源机黑名单。", flush=True)
+        if whitelist is not None:
+            print(f"已接续 {len(whitelist['entries'])} 个端口的源机白名单。", flush=True)
         if daily_plan is not None:
             print(f"已接续 {len(daily_plan['incoming'])} 个节点的每日流量历史（最近 30 天）。", flush=True)
 
 
 def recover_target(host):
-    with host.temp_lock(), defer_interrupts():
+    with host.temp_lock(), host.access_lock(), defer_interrupts():
         if not exists(JOURNAL):
             pending = pending_file(Path(JOURNAL))
             if exists(pending):
@@ -1668,12 +2001,11 @@ def recover_target(host):
             host.legacy(remove=True)
             return
         tx = journal_read()
-        with host.blacklist_lock() if "blacklist" in tx else contextlib.nullcontext():
-            if tx["phase"] == "publish":
-                publish_target(host, tx, recovering=True)
-            else:
-                restore_target(host, tx, recovering=True)
-                host.legacy(remove=True)
+        if tx["phase"] == "publish":
+            publish_target(host, tx, recovering=True)
+        else:
+            restore_target(host, tx, recovering=True)
+            host.legacy(remove=True)
 
 
 class Workspace:
@@ -1880,7 +2212,6 @@ def send(args, host, workspace):
         print(f"目标机提示输入令牌时粘贴这一串：{token}", flush=True)
 
     def cleanup():
-        host.legacy(remove=True)
         workspace.cleanup()
 
     serve_packet("0.0.0.0" if args.direct else "127.0.0.1", transfer_port,
@@ -1928,7 +2259,6 @@ def export_ssh(host, workspace):
     require(not sys.stdout.isatty(), "请从 Windows PowerShell 启动自动迁移")
     host.legacy()
     packet = source_bundle(host)
-    host.legacy(remove=True)
     workspace.cleanup()
     write_ssh_frame(sys.stdout.buffer, packet)
 
