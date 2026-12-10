@@ -74,6 +74,7 @@ def packet(nodes, origin="a" * 64, blacklist=(), daily=None, whitelist=(), xray=
 
 
 DAILY_PROGRAM = (Path(__file__).parent / "fixtures/jieshu_traffic.py").read_bytes()
+DAILY_CLOCK_SAFE_PROGRAM = (Path(__file__).parent / "fixtures/jieshu_traffic_clock_safe.py").read_bytes()
 
 
 class DailyKernel:
@@ -367,13 +368,13 @@ class TransactionTests(unittest.TestCase):
         self.host.enabled_units.add(q.CIDR_UNIT)
         return data
 
-    def setup_daily(self):
-        Path(q.TRAFFIC_PROGRAM).write_bytes(DAILY_PROGRAM)
+    def setup_daily(self, program=DAILY_PROGRAM):
+        Path(q.TRAFFIC_PROGRAM).write_bytes(program)
         for name, content in q.TRAFFIC_UNITS.items():
             (Path(q.SYSTEMD) / name).write_text(content)
         self.host.enabled_units.update(q.TRAFFIC_ENABLED)
         self.host.active_units.update(q.TRAFFIC_ENABLED)
-        module = self.host.daily_module(DAILY_PROGRAM)
+        module = self.host.daily_module(program)
         self.host.collect_daily(module)
         for record, upload, download in ((self.main, 10, 20), (self.old, 100, 200), (self.keep, 500, 600)):
             self.host.daily_kernel.add(q.daily_key(record), upload, download)
@@ -384,6 +385,71 @@ class TransactionTests(unittest.TestCase):
         state = q.decode_json(q.daily_path().read_bytes())
         today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
         return state["users"][tag]["days"][today]
+
+    def test_clock_safe_migration_keeps_future_relative_history_and_local_baselines(self):
+        self.assertEqual(q.sha(DAILY_CLOCK_SAFE_PROGRAM), q.TRAFFIC_CLOCK_SAFE_SHA256)
+        module = self.setup_daily(DAILY_CLOCK_SAFE_PROGRAM)
+        new = node("vless-temp-cycle", 40023, quota=True)
+        created = int(time.time()) - 10 * 86400
+        new.meta.update(CREATE_EPOCH=str(created), EXPIRE_EPOCH=str(created + 90 * 86400))
+        new.quota.update(CREATED_EPOCH=str(created + 1), NEXT_RESET_EPOCH=str(created + 2592001))
+        incoming = [node("main", 443), new]
+        daily = daily_payload(incoming)
+        daily["program_sha256"] = q.TRAFFIC_CLOCK_SAFE_SHA256
+        future = (dt.datetime.now(module.TZ).date() + dt.timedelta(days=1)).isoformat()
+        daily["users"][new.tag]["days"][future] = {"upload": 300, "download": 600}
+
+        q.apply_bundle(self.host, packet(incoming, daily=daily))
+        migrated = q.env_decode(Path(q.policy_paths(new.port)["quota"]).read_bytes())
+        self.assertEqual(migrated["CREATED_EPOCH"], new.quota["CREATED_EPOCH"])
+        self.assertEqual(migrated["NEXT_RESET_EPOCH"], new.quota["NEXT_RESET_EPOCH"])
+        self.host.daily_kernel.add(q.daily_key(new), 7, 9)
+        for _ in range(2):
+            state = self.host.collect_daily(module)
+            self.assertEqual(state["users"][new.tag]["days"][future], {"upload": 307, "download": 609})
+        exported = self.host.source_daily([self.current(new.port)])
+        self.assertEqual(exported["program_sha256"], q.TRAFFIC_CLOCK_SAFE_SHA256)
+        self.assertEqual(exported["users"][new.tag]["days"][future], {"upload": 307, "download": 609})
+
+        plan = self.host.prepare_daily(daily, incoming, incoming)
+        del state["users"][new.tag]["days"][future]
+        module.save_state(q.daily_path(), state)
+        with self.assertRaisesRegex(q.MigrationError, "每日流量历史不完整"):
+            self.host.verify_daily(plan)
+
+    def test_legacy_collector_rejects_future_relative_history_before_writing(self):
+        module = self.setup_daily()
+        incoming = [node("main", 443)]
+        daily = daily_payload(incoming)
+        daily["program_sha256"] = q.TRAFFIC_CLOCK_SAFE_SHA256
+        future = (dt.datetime.now(module.TZ).date() + dt.timedelta(days=1)).isoformat()
+        daily["users"]["main"]["days"][future] = {"upload": 300, "download": 600}
+        original = q.daily_path().read_bytes()
+        with self.assertRaisesRegex(q.MigrationError, "旧版每日流量组件"):
+            q.apply_bundle(self.host, packet(incoming, daily=daily))
+        self.assertEqual(q.daily_path().read_bytes(), original)
+        self.assertFalse(q.exists(q.JOURNAL))
+
+        state = module.load_state(q.daily_path())
+        state["users"]["main"]["days"][future] = {"upload": 10, "download": 20}
+        module.save_state(q.daily_path(), state)
+        original = q.daily_path().read_bytes()
+        with self.assertRaisesRegex(q.MigrationError, "旧版每日流量组件"):
+            self.host.collect_daily(module)
+        self.assertEqual(q.daily_path().read_bytes(), original)
+
+    def test_daily_program_validation_rejects_unknown_bytes_and_keeps_plan_pin(self):
+        self.setup_daily(DAILY_CLOCK_SAFE_PROGRAM)
+        incoming = [node("main", 443)]
+        plan = self.host.prepare_daily(daily_payload(incoming), incoming, incoming)
+        with self.assertRaisesRegex(q.MigrationError, "每日流量恢复程序校验失败"):
+            corrupt = dict(plan, program=base64.b64encode(DAILY_CLOCK_SAFE_PROGRAM + b"\n").decode())
+            q.validate_daily_plan(corrupt, incoming, [])
+        with self.assertRaisesRegex(q.MigrationError, "vless_traffic 版本不支持"):
+            self.host.daily_module(DAILY_CLOCK_SAFE_PROGRAM + b"\n")
+        Path(q.TRAFFIC_PROGRAM).write_bytes(DAILY_PROGRAM)
+        with self.assertRaisesRegex(q.MigrationError, "每日流量程序已改变"):
+            self.host.merge_daily(plan, plan["incoming"])
 
     def test_replace_443_and_matching_port_keep_disjoint_and_remap_tag(self):
         incoming_main = node("main", 443, quota=True)
