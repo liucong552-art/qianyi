@@ -9,7 +9,7 @@
 - WG-NAT 节点使用目标机已有的同名 WireGuard 接口。预检会检查其标记路由和最近握手，路由短暂刷新时自动重试，持续异常则停止迁移。迁入节点改用目标机的 mark、路由表和优先级。
 - 工具预检目标机 Xray 配置和 WG-NAT 运行配置。端口冲突、未知归属、节点暂停或目标端口的实例专属限速会阻止接管。源机限速不随节点导出，目标机现有的新版独立限速按原规则运行。
 - 迁入端口的原生黑白名单随节点迁移。节点专属规则绑定目标机的节点实例，独立规则保持独立。未知或冲突的归属须先用 jieshu 处理。
-- 源端有每日流量历史时，两端须通过 jieshu 预装匹配的原生每日流量组件。工具会接续最近 30 个北京时间自然日的记录，目标使用自己的计数器继续累计。
+- 源端有每日流量历史时，两端须通过 jieshu 预装通过 SHA-256 校验的原生每日流量组件。工具兼容受支持的新旧采集器，目标使用自己的计数器继续累计最近 30 个北京时间自然日的记录。旧采集器遇到晚于本机日期的记录时，须先校准时钟或更新采集器再继续。
 
 ## Windows 一键迁移
 
@@ -25,7 +25,7 @@
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $body = $client.DownloadData('https://raw.githubusercontent.com/liucong552-art/qianyi/main/qianyi.ps1')
         $hash = ([BitConverter]::ToString($sha256.ComputeHash($body))).Replace('-', '').ToLowerInvariant()
-        if ($hash -ne '95edbd85298e4ae87284c1607048ad9e53c67685fe2d85564c94a4ec3f27f33e') {
+        if ($hash -ne 'c7c31d597987f690b804545b3eea8a05bf6774cfb8944560c822fbee968e3558') {
             throw '启动脚本校验失败，请重新打开 GitHub README 并复制最新命令。'
         }
     }
@@ -59,7 +59,7 @@ Windows 会用已有私钥分别登录两台 VPS，通过 SSH 把快照从源机
   trap 'exit 129' HUP
   curl --proto '=https' -fsSL --max-time 90 \
     https://raw.githubusercontent.com/liucong552-art/qianyi/main/qianyi.py -o "$d/qianyi.py"
-  printf '%s  %s\n' '05d0a03f7d973feee5f74ba269ad5fc2896a35c173bf5344a336f4b898c3b0c3' "$d/qianyi.py" | sha256sum -c -
+  printf '%s  %s\n' '9f54572c62186c7abdf778f3705a6118e4855a1ee9e5430c381bb42cf2477e86' "$d/qianyi.py" | sha256sum -c -
   python3 -I -B "$d/qianyi.py" send
 )
 ```

@@ -56,6 +56,8 @@ MAIN_DEFAULTS = "/etc/default/vless-reality"
 JOURNAL = f"{STATE}/.qianyi-recovery.json"
 TRAFFIC_PROGRAM = "/usr/local/sbin/vless_traffic"
 TRAFFIC_SHA256 = "8aba583afe39c5c8ad21efa6c4b2616ef4f47080d5810484a194b3ea5979af49"
+TRAFFIC_CLOCK_SAFE_SHA256 = "399ac911ef5aa5fbec1dab1737ef3f9cd795c5c10be3513276046ec6bfd09f3f"
+TRAFFIC_PROGRAM_HASHES = (TRAFFIC_SHA256, TRAFFIC_CLOCK_SAFE_SHA256)
 TRAFFIC_TABLE = "vr_daily_traffic"
 TRAFFIC_UNITS = {
     "vless-traffic.service": """[Unit]
@@ -497,7 +499,7 @@ def validate_daily_records(records, nodes):
 
 def validate_daily_payload(daily, nodes):
     require(isinstance(daily, dict) and set(daily) == {"program_sha256", "users"}
-            and daily["program_sha256"] == TRAFFIC_SHA256, "每日流量组件版本不支持")
+            and daily["program_sha256"] in TRAFFIC_PROGRAM_HASHES, "每日流量组件版本不支持")
     validate_daily_records(daily["users"], nodes)
 
 
@@ -508,8 +510,15 @@ def validate_daily_plan(plan, new, old):
     validate_daily_records(plan["incoming"], new)
     validate_daily_records(plan["before"], old)
     require(isinstance(plan["program"], str) and len(plan["program"]) <= MAX_STATE_FILE * 2
-            and sha(base64.b64decode(plan["program"], validate=True)) == TRAFFIC_SHA256,
+            and sha(base64.b64decode(plan["program"], validate=True)) in TRAFFIC_PROGRAM_HASHES,
             "每日流量恢复程序校验失败")
+
+
+def require_daily_clock(module, records, today):
+    if not module.clock_rollback_safe:
+        current = today.isoformat()
+        require(not any(day > current for record in records.values() for day in record["days"]),
+                "旧版每日流量组件会丢弃晚于本机日期的记录，请校准时钟或更新统计组件")
 
 
 def daily_guard_units(plan):
@@ -1489,23 +1498,37 @@ fi""", node.port, "main" if node.main else "temp", node.family)
         raise MigrationError("等待节点稳定监听超时，请查看目标机对应的 systemd 服务")
 
     def daily_module(self, program):
-        require(sha(program) == TRAFFIC_SHA256, "vless_traffic 版本不支持，请先对齐原生统计组件")
+        digest = sha(program)
+        require(digest in TRAFFIC_PROGRAM_HASHES, "vless_traffic 版本不支持，请先对齐原生统计组件")
         module = ModuleType("qianyi_native_daily")
         module.__file__ = TRAFFIC_PROGRAM
         exec(compile(program, TRAFFIC_PROGRAM, "exec"), module.__dict__)
         module.STATE = Path(STATE)
         module.PROGRAM = Path(TRAFFIC_PROGRAM)
         module.UNIT_DIR = Path(SYSTEMD)
+        module.clock_rollback_safe = digest == TRAFFIC_CLOCK_SAFE_SHA256
         return module
 
-    def collect_daily(self, module):
-        # The caller holds temp.lock, also taken by every native collector entry.
+    def daily_plan_module(self, plan):
+        program = base64.b64decode(plan["program"], validate=True)
+        require(secure_read(TRAFFIC_PROGRAM) == program, "目标机每日流量程序已改变，请核对迁移计划")
+        return self.daily_module(program)
+
+    def check_daily_state(self, module, today):
         path = daily_path()
         require(path.resolve() == path, "每日流量状态路径为符号链接")
         if exists(path):
             secure_read(path, MAX_PACKET)
+            if not module.clock_rollback_safe:
+                require_daily_clock(module, module.load_state(path)["users"], today)
+        return path
+
+    def collect_daily(self, module, now=None):
+        # The caller holds temp.lock, also taken by every native collector entry.
+        now = now or dt.datetime.now(module.TZ)
         try:
-            return module.collect(root=Path(STATE))
+            self.check_daily_state(module, now.date())
+            return module.collect(root=Path(STATE), now=now)
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
             raise MigrationError("每日流量采集失败，请先检查原生 vless_traffic 是否能正常运行") from None
 
@@ -1517,19 +1540,19 @@ fi""", node.port, "main" if node.main else "temp", node.family)
         state = self.collect_daily(self.daily_module(program))
         records = {node.tag: portable_daily(state["users"][node.tag]) for node in nodes
                    if node.tag in state["users"]}
-        payload = {"program_sha256": TRAFFIC_SHA256, "users": records}
+        payload = {"program_sha256": sha(program), "users": records}
         validate_daily_payload(payload, nodes)
         return payload
 
     def prepare_daily(self, daily, incoming, nodes):
         require(exists(TRAFFIC_PROGRAM), "目标机需先通过 jieshu 安装原生每日流量组件")
         program = secure_read(TRAFFIC_PROGRAM)
-        self.daily_module(program)
+        module = self.daily_module(program)
         require(self.enabled("vless-traffic.timer") and self.active("vless-traffic.timer"),
                 "目标机原生每日流量定时器未启用或未运行")
-        path = daily_path()
-        require(path.resolve() == path and not exists(pending_file(path)),
-                f"每日流量路径异常或有未完成写入 {path}")
+        today = dt.datetime.now(module.TZ).date()
+        path = self.check_daily_state(module, today)
+        require(not exists(pending_file(path)), f"每日流量路径有未完成写入 {path}")
         records = {}
         for original, node in zip(incoming, nodes, strict=True):
             if original.tag in daily["users"]:
@@ -1537,20 +1560,23 @@ fi""", node.port, "main" if node.main else "temp", node.family)
                 record.update(tag=node.tag, port=node.port, key=daily_key(node))
                 records[node.tag] = record
         validate_daily_records(records, nodes)
+        require_daily_clock(module, records, today)
         return {"install": False, "directory_created": False,
                 "program": base64.b64encode(program).decode(), "incoming": records, "before": {}}
 
     def capture_daily_before(self, plan, old):
         if not plan["install"]:
-            module = self.daily_module(base64.b64decode(plan["program"], validate=True))
+            module = self.daily_plan_module(plan)
             state = self.collect_daily(module)
             plan["before"] = {node.tag: portable_daily(state["users"][node.tag]) for node in old
                               if node.tag in state["users"]}
             validate_daily_records(plan["before"], old)
 
     def merge_daily(self, plan, records):
-        module = self.daily_module(base64.b64decode(plan["program"], validate=True))
-        state = self.collect_daily(module)
+        module = self.daily_plan_module(plan)
+        now = dt.datetime.now(module.TZ)
+        require_daily_clock(module, records, now.date())
+        state = self.collect_daily(module, now=now)
         for tag, saved in records.items():
             record = state["users"].get(tag)
             if record is not None:
@@ -1559,7 +1585,6 @@ fi""", node.port, "main" if node.main else "temp", node.family)
                 # Keep the just-collected target baselines. Source counter names
                 # and byte baselines are never attached to the destination.
                 record["days"] = copy.deepcopy(saved["days"])
-        now = dt.datetime.now(module.TZ)
         module.prune(state, module.discover(Path(STATE), now), now.date())
         module.save_state(daily_path(), state)
 
@@ -1568,20 +1593,23 @@ fi""", node.port, "main" if node.main else "temp", node.family)
         self.verify_daily(plan)
 
     def verify_daily(self, plan):
-        module = self.daily_module(secure_read(TRAFFIC_PROGRAM))
+        module = self.daily_plan_module(plan)
         state = module.load_state(daily_path())
         now = dt.datetime.now(module.TZ)
         nodes = module.discover(Path(STATE), now)
-        cutoff = (now.date() - dt.timedelta(days=29)).isoformat()
-        today = now.date().isoformat()
+        require_daily_clock(module, plan["incoming"], now.date())
         for tag, saved in plan["incoming"].items():
             if tag not in nodes:
                 continue
             actual = state["users"].get(tag)
             require(actual is not None and actual["key"] == nodes[tag]["key"] == saved["key"],
                     f"每日流量没有正确接续节点 {tag}")
+            today = now.date()
+            if module.clock_rollback_safe:
+                today = module.accounting_day(today, saved["days"])
+            cutoff = (today - dt.timedelta(days=29)).isoformat()
             for day, count in saved["days"].items():
-                if cutoff <= day <= today:
+                if cutoff <= day:
                     require(day in actual["days"] and all(actual["days"][day][key] >= value
                             for key, value in count.items()), f"每日流量历史不完整 {tag}")
 
@@ -1608,7 +1636,7 @@ fi""", node.port, "main" if node.main else "temp", node.family)
                     self.sys("disable", name)
                 remove_file(path)
         if exists(TRAFFIC_PROGRAM):
-            require(sha(secure_read(TRAFFIC_PROGRAM)) == TRAFFIC_SHA256, "每日流量程序被外部改动")
+            self.daily_plan_module(plan)
             remove_file(TRAFFIC_PROGRAM)
         if TRAFFIC_TABLE in self.tables():
             self.nft(f"delete table inet {TRAFFIC_TABLE}")
